@@ -14,11 +14,12 @@ This repo is entirely pedagogical; we shall also explore some optimizations with
 
 ## Roadmap
 
-- **Hidden Markov models**, with both discrete and continuous observations
+- **Hidden Markov models**, with both discrete and continuous observations ([reference document for HMMs](https://karczmarczuk.users.greyc.fr/TEACH/TAL/Doc/jurafsky_martin.pdf)) :
   - [x] Forward algorithm (scaled, numerically stable)
   - [x] Viterbi decoding
-  - [ ] Forward-backward (smoothing)
-  - [ ] Baum-Welch (EM learning)
+  - [x] Forward-backward (smoothing)
+  - [x] Baum-Welch (EM learning)
+  - [ ] KMeans initialization (BIC/AIC)
 - **Kalman filters**
   - [ ] Linear Gaussian filter and likelihood
 - **Bootstrap particle filters**
