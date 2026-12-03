@@ -1,0 +1,21 @@
+[project]
+name = "regswitch"
+version = "0.1.0"
+description = "A pedagogical walk from hidden Markov models to particle filters."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
