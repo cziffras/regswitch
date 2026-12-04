@@ -24,11 +24,15 @@ class EmissionModel(Protocol):
 
     theta: np.ndarray  # (d,) flat parameter vector
 
-    def likelihoods(self, seq_obs):
+    def log_likelihoods(self, seq_obs):
         """(T, N) matrix L[t, j] = b_j(o_t; theta_j)"""
         ...
 
     def fit_weighted(self, seq_obs, gammas): ...
+
+    def sample(self, q):
+        """Samples an observation given a current hiddent state."""
+        ...
 
 
 class CategoricalEmission:
@@ -44,8 +48,11 @@ class CategoricalEmission:
     def B(self):
         return self.theta.reshape(self.shape)  # structured view of theta, no copy
 
-    def likelihoods(self, seq_obs):
-        return self.B[np.asarray(seq_obs)]  # (T, N)
+    def log_likelihoods(self, seq_obs):
+        with np.errstate(
+            divide="ignore"
+        ):  # -inf is not a problem in viterbi we only consider argmax
+            return np.log(self.B[np.asarray(seq_obs)])  # (T, N)
 
     def fit_weighted(self, seq_obs, gammas):  # gammas is (T, N)
         """Formula A.28 from reference document."""
@@ -56,6 +63,47 @@ class CategoricalEmission:
         B_hat = counts / np.sum(gammas, axis=0)  # (M, N)
         return CategoricalEmission(B_hat)
 
+    def sample(self, q, rng):
+        u = rng.uniform()
+        cdf = np.cumsum(self.B[:, q])  # cumulative distribution function
+        cdf[-1] = 1
+        # This is NOT the most efficient way to sample
+        # from a categorical, but it is more intuitive
+        # we could have written np.choice(M, self.B[:, q])
+        return np.searchsorted(cdf, u)
+
+
+class GaussianEmission:
+    """Gaussian emission model. Does not support n-dimensional observations."""
+
+    def __init__(self, mu, sigma):
+        self.theta = np.concatenate([np.asarray(mu, float), np.asarray(sigma, float)])
+        self.N = len(mu)
+
+    @property
+    def mu(self):
+        return self.theta[: self.N]  # (N,)
+
+    @property
+    def sigma(self):
+        return self.theta[self.N :]  # (N,)
+
+    def log_likelihoods(self, seq_obs):
+        x = np.asarray(seq_obs, float)[:, None]  # (T, 1)
+        z = (x - self.mu[None, :]) / self.sigma[None, :]  # (T, N)
+        log_b = -0.5 * z**2 - np.log(self.sigma * np.sqrt(2 * np.pi))
+        return log_b
+
+    def fit_weighted(self, seq_obs, gammas):
+        x = np.asarray(seq_obs, float)[:, None]
+        w = gammas / np.sum(gammas, axis=0)[:, None]  # (T, N)
+        mus = (w * x).sum(axis=0)
+        sigmas = np.sqrt((w * (seq_obs - mus) ** 2).sum(axis=0))
+        return GaussianEmission(mus, np.maximum(sigmas, 1e-6))
+
+    def sample(self, q, rng):
+        return rng.normal(loc=self.mu[q], scale=self.sigma[q], size=1)
+
 
 class HMM:
     def __init__(self, Q, A, emission, pi0):
@@ -64,44 +112,18 @@ class HMM:
         self.emission = emission  # with CategoricalEmission, B of shape (|O|, N)
         self.pi0 = pi0
 
-    def log_likelihood_naive(self, seq_obs):
-        """
-        Log-likelihood of an observation sequence, naive recursive version.
-
-        This function computes the likelihood of an observation sequence given an HMM.
-        We only have access to the generating model, not to the hidden states themselves;
-        we denote lambda = (A, B). For each observation o_i there is a corresponding hidden
-        state q_i with i in 1..T, and (q_i) has Markovian dynamics.
-
-        This implementation is a "naive" version that is the literal
-        Figure A.7 of the reference document.
-
-        Parameters
-        ----------
-        seq_obs : sequence of int, length T
-            Observation sequence.
-
-        Returns
-        -------
-        loglik : float
-            log P(o_1, ..., o_T), without scaling (underflows for long sequences).
-        """
-        L = self.emission.likelihoods(seq_obs)  # (T, N), L[t, j] = b_j(o_t)
-
-        @cache
-        def alpha(t, j):
-            if t == 0:
-                return self.pi0[j] * L[0, j]
-            return sum(
-                [alpha(t - 1, q) * self.A[q, j] * L[t, j] for q in range(len(self.Q))]
-            )
-
-        termination = sum([alpha(len(seq_obs) - 1, q) for q in range(len(self.Q))])
-        return np.log(termination)
+    def _scaled_emission_likelihoods(self, seq_obs):
+        """Row-rescaled emission likelihoods: returns L, with max_j L[t, j] = 1,
+        and log_shift, such that b_j(o_t) = L[t, j] * exp(log_shift[t])."""
+        log_b = self.emission.log_likelihoods(seq_obs)
+        log_shift = log_b.max(axis=1)
+        return np.exp(log_b - log_shift[:, None]), log_shift
 
     def log_likelihood(self, seq_obs):
         """
         Log-likelihood of an observation sequence, with the scaled forward algorithm.
+        b_j(o_t) = L_tilde[t, j] * exp(m_t), so c_t = c_tilde_t * exp(m_t) and
+        log P(O) = sum_t log c_tilde_t + sum_t m_t.
 
         Parameters
         ----------
@@ -119,9 +141,11 @@ class HMM:
         -----
         See `_forward` for the derivation.
         """
-        L = self.emission.likelihoods(seq_obs)  # (T, N), L[t, j] = b_j(o_t)
+        L, log_shift = self._scaled_emission_likelihoods(
+            seq_obs
+        )  # (T, N), L[t, j] = b_j(o_t)
         logliks, alphas = self._forward(L)
-        return logliks.sum(), alphas[-1]
+        return logliks.sum() + log_shift.sum(), alphas[-1]
 
     def _forward(self, L):
         r"""
@@ -258,17 +282,17 @@ class HMM:
 
         N = len(self.Q)  # the number of states
         log_A = np.log(self.A)
-        L = self.emission.likelihoods(seq_obs)  # (T, N), L[t, j] = b_j(o_t)
+        L = self.emission.log_likelihoods(seq_obs)  # (T, N), L[t, j] = b_j(o_t)
 
         # what is called initialization step in Figure A.9
-        log_v = np.log(self.pi0 * L[0])
+        log_v = np.log(self.pi0) + L[0]
         paths = np.array([[j] for j in range(N)])  # (N, 1)
 
         # A[i, j] --> prob transition from i to j
         for l in L[1:]:
             a = log_v[:, None] + log_A
             best_i = a.argmax(axis=0)
-            log_v = np.max(a, axis=0) + np.log(l)
+            log_v = np.max(a, axis=0) + l
             paths = np.concatenate((paths[best_i], np.arange(N)[:, None]), axis=1)
 
         best_path_idx = log_v.argmax(axis=0)
@@ -411,7 +435,7 @@ class HMM:
         Rabiner (1989), A tutorial on hidden Markov models and selected applications in speech recognition.
         """
         T, N = len(seq_obs), len(self.Q)
-        L = self.emission.likelihoods(seq_obs)
+        L, log_shift = self._scaled_emission_likelihoods(seq_obs)
         log_cs, alphas = self._forward(L)
         cs = np.exp(log_cs)
 
@@ -432,7 +456,7 @@ class HMM:
 
         gammas = alphas * betas
 
-        return np.sum(log_cs, axis=0), xis, gammas
+        return np.sum(log_cs, axis=0) + log_shift.sum(), xis, gammas
 
     def fit(self, seq_obs, early_stopping=0.01, max_iter=1000):
         """
@@ -458,7 +482,7 @@ class HMM:
         See `forward_backward` for the derivation of xi, gamma and of the re-estimation formulas.
         """
         model = self
-        prev_loglik = -np.inf
+        prev_loglik, loglik = -np.inf, 0
         for _ in range(max_iter):
             loglik, xis, gammas = model.forward_backward(seq_obs)
             # A_hat is our estimation of the transition matrix !
@@ -471,4 +495,43 @@ class HMM:
             if loglik - prev_loglik < early_stopping:
                 break
             prev_loglik = loglik
-        return model
+
+        return model, loglik - prev_loglik < early_stopping
+
+    def sample(self, n_samples, rng):
+        """
+        Ancestral sampling of hidden states and observations. This sampling method first
+        uses the initial distribution and the transition matrix to generate hidden states
+        that verify the model's assumptions (Markov dynamics) and then uses the sampled
+        hidden states to generate observations with the emission model (mutual independence
+        conditionally to q_t).
+
+        Parameters
+        ----------
+        n_samples : int
+            Length T of the sequence.
+        rng : np.random.Generator
+            Random generator, e.g. np.random.default_rng(seed), for reproducibility.
+
+        Returns
+        -------
+        hidden_states : np.ndarray of int, shape (T,)
+            q_{1:T}, drawn with q_1 ~ pi0 and q_{t+1} ~ A[q_t, :].
+        observations : np.ndarray, shape (T,)
+            o_{1:T}, drawn with o_t ~ b_{q_t}; the dtype is the one returned by the emission model.
+        """
+        N = len(self.pi0)
+        hidden_states = np.empty(n_samples, dtype=int)
+        observations = (
+            []
+        )  # a list since we do not know prior to sampling if observations are
+        # continuous (float) or categorical (int)
+
+        curr = rng.choice(N, p=self.pi0)
+        for n in range(n_samples):
+            if n > 0:
+                curr = rng.choice(N, p=self.A[curr])
+            hidden_states[n] = curr
+            observations.append(self.emission.sample(q=curr, rng=rng))
+
+        return hidden_states, np.array(observations)
